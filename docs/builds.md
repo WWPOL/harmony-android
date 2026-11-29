@@ -740,6 +740,49 @@ A change to either workflow should keep those tests passing and their assertions
 assertion stops describing what the workflow needs, change the workflow or the assertion
 deliberately, not by loosening it until it passes.
 
+## The tests never fetch anything at test time
+
+Robolectric does not ship the Android framework it runs tests against: it downloads one
+`android-all-instrumented` jar per SDK level — 100 to 130 MB each — when a test starts, into
+`~/.m2`, through its own `MavenArtifactFetcher`. On a runner there is no `~/.m2` to start from,
+so every run paid that fetch inside the test task, and a fetch that was slow or refused did not
+fail one test: it failed the class that was starting, and the next, and the next. The build job
+died on `2c880af` and `3f2fadd` exactly this way, with the APK, the artifact and the publish
+skipped behind it:
+
+```
+AccountAppearanceRenderTest > classMethod FAILED
+    java.lang.AssertionError at MavenArtifactFetcher.java:129
+        Caused by: java.util.concurrent.ExecutionException
+            Caused by: java.io.IOException at HttpURLConnection.java:2034
+...
+> Could not execute test class 'lol.mony.harmony.EmojiImageRenderTest'.
+   ... 98 classes
+```
+
+Nothing in that is a test failing. It is the suite unable to start, and it is invisible on a
+machine that has run the tests before, because the jars are already in `~/.m2`.
+
+So the jars are Gradle dependencies now (`robolectricSdkLevels` in `app/build.gradle.kts`),
+resolved through the cache like anything else, and `unpackRobolectricSdks` puts them in one flat
+directory that the test JVM reads with `robolectric.offline=true` and
+`robolectric.dependency.dir`. Three things follow, and `npm test` asserts all three:
+
+- **One configuration per SDK level.** All four jars share the coordinate
+  `org.robolectric:android-all-instrumented`, so a single configuration lets Gradle's conflict
+  resolution keep the newest and drop the rest — leaving one SDK and three levels failing at test
+  time. Each level is its own resolution.
+- **The levels resolved are the levels the tests name.** A `@Config(sdk = [31])` added without a
+  row in `robolectricSdkLevels` fails with "Unable to locate dependency" rather than at compile
+  time, so a test compares the two sets.
+- **The build job caches `~/.gradle/caches` and `~/.gradle/wrapper`.** The jars do not change
+  between runs; without the cache a run that resolves them is only a slower version of the fetch
+  it replaced. The key names the Gradle files and a prefix `restore-keys` keeps the jars a version
+  bump did not touch.
+
+A missing jar is now a resolution failure that names the coordinate it could not get, before any
+test runs, which is the error that should have been there all along.
+
 ## What is not verified here
 
 The workflows are checked by parsing them and by running their shell steps on a machine, and

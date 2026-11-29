@@ -1,4 +1,12 @@
 import java.util.Properties
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
 
 plugins {
     alias(libs.plugins.android.application)
@@ -90,6 +98,79 @@ val testKeystoreProperties = Properties().apply {
 }
 val hasTestSigning = testKeystorePropertiesFile.isFile &&
     !testKeystoreProperties.getProperty("storeFile").isNullOrBlank()
+
+// The Android SDKs Robolectric runs its tests against, resolved as ordinary dependencies.
+//
+// Robolectric otherwise downloads one `android-all-instrumented` jar per SDK level itself, at
+// test time, into `~/.m2`. Nothing caches that on a CI runner, so every run fetched 100-130 MB
+// inside the test task, and a fetch that was slow or refused failed the whole suite before any
+// test ran (see the note in `testOptions` below). Resolving them here moves the fetch to Gradle,
+// where it is cached, retried, and fails with the coordinate it could not get.
+//
+// The versions are Robolectric's own: `<android version>-robolectric-<build>-i7`. `i7` is the
+// instrumentation revision this Robolectric expects (PREINSTRUMENTED_VERSION in
+// `DefaultSdkProvider`), and each row is the SDK the `@Config(sdk = [...])` in the tests names.
+// Only the levels the tests actually ask for are listed; a new `@Config(sdk = ...)` adds a row,
+// and a missing one fails with "Unable to locate dependency", not silently.
+val robolectricSdkLevels = mapOf(
+    27 to "8.1.0-robolectric-4611349-i7",
+    28 to "9-robolectric-4913185-2-i7",
+    29 to "10-robolectric-5803371-i7",
+    30 to "11-robolectric-6757853-i7",
+)
+
+// One configuration per SDK level. All four jars share the coordinate
+// `org.robolectric:android-all-instrumented`, so asking for them in a single configuration lets
+// Gradle's conflict resolution keep the newest and drop the rest ("8.1.0-... -> 11-..."), which
+// would leave the suite with one SDK and the other three failing to resolve at test time. A
+// configuration each keeps them four separate resolutions, which is what they are.
+val robolectricSdks: List<Configuration> = robolectricSdkLevels.values.map { version ->
+    configurations.create("robolectricSdk$version") {
+        isCanBeConsumed = false
+        isCanBeResolved = true
+        isVisible = false
+        dependencies.add(project.dependencies.create("org.robolectric:android-all-instrumented:$version"))
+    }
+}
+
+// One flat directory of the jars, which is the shape `robolectric.dependency.dir` reads: it looks
+// for `<artifactId>-<version>.jar` beside the directory it is given, with no repository layout.
+val robolectricSdkDir: Provider<Directory> = layout.buildDirectory.dir("robolectric-sdks")
+
+/**
+ * Copies the resolved SDK jars into [robolectricSdkDir] under the names Robolectric looks for.
+ *
+ * A plain `Sync`/`Copy` task cannot be used here: the build runs with
+ * `org.gradle.configuration-cache=true`, and a `Copy`'s spec is not serializable into the cache
+ * ("error writing value of type SingleParentCopySpec"). So the work is done explicitly, over a
+ * `ConfigurableFileCollection`, which is.
+ */
+abstract class UnpackRobolectricSdks : DefaultTask() {
+    /** The jars Gradle resolved, whatever their names are in its cache. */
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract val jars: ConfigurableFileCollection
+
+    /** Where they go: one flat directory, named as Maven names them. */
+    @get:OutputDirectory
+    abstract val destination: DirectoryProperty
+
+    @TaskAction
+    fun unpack() {
+        val out = destination.get().asFile
+        out.deleteRecursively()
+        out.mkdirs()
+        // Robolectric's LocalDependencyResolver asks for `<artifactId>-<version>.jar`, which is
+        // the name Gradle keeps too; the copy keeps it rather than inventing one.
+        jars.files.forEach { jar -> jar.copyTo(out.resolve(jar.name), overwrite = true) }
+    }
+}
+
+val unpackRobolectricSdks = tasks.register<UnpackRobolectricSdks>("unpackRobolectricSdks") {
+    description = "Puts Robolectric's Android SDK jars where robolectric.dependency.dir reads them"
+    jars.from(robolectricSdks)
+    destination.set(robolectricSdkDir)
+}
 
 android {
     namespace = "lol.mony.harmony"
@@ -188,6 +269,32 @@ android {
     testOptions {
         unitTests {
             isIncludeAndroidResources = true
+            all {
+                // Robolectric fetches the Android SDK it runs against -- a 100-130 MB
+                // `android-all-instrumented` jar per SDK level -- *at test time*, into `~/.m2`,
+                // through its own `MavenArtifactFetcher`. A CI runner starts with no `~/.m2` and
+                // the workflow caches nothing, so every run paid that fetch inside the test task,
+                // and a fetch that was slow or refused failed the run before a single test
+                // executed:
+                //
+                //   AccountAppearanceRenderTest > classMethod FAILED
+                //       java.lang.AssertionError at MavenArtifactFetcher.java:129
+                //           Caused by: java.io.IOException at HttpURLConnection.java:2034
+                //
+                // That is not a test failing, it is 63 of them unable to start, and it took the
+                // build job (and with it the APK, the artifact and the publish) down.
+                //
+                // So the jars are resolved as ordinary Gradle dependencies by the
+                // `robolectricSdks` configurations above, which Gradle caches like anything else,
+                // and Robolectric is told to read them from that resolved directory instead of
+                // asking the network. A missing jar is now a resolution failure that names the
+                // coordinate, not a test-time surprise.
+                it.systemProperty("robolectric.offline", "true")
+                it.systemProperty("robolectric.dependency.dir", robolectricSdkDir.get().asFile.absolutePath)
+                // The directory has to be filled before the test JVM reads it: without this the
+                // first run after a clean would find it empty and fail exactly as it used to.
+                it.dependsOn(unpackRobolectricSdks)
+            }
         }
     }
 

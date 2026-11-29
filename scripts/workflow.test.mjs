@@ -897,3 +897,68 @@ test('nothing the publisher uploads carries a label, which would hide the file n
   assert.match(source, /export async function retireRollingScheme/, 'the old rolling releases are removed');
   assert.match(source, /LEGACY_ROLLING_PREFIX/, 'and only a rolling tag or release is ever touched');
 });
+
+// The build job failed on `2c880af` and `3f2fadd` with no failing test: Robolectric downloads
+// the Android SDK it runs against (`android-all-instrumented`, one 100-130 MB jar per SDK
+// level) *at test time*, into `~/.m2`, through its own `MavenArtifactFetcher`. A runner starts
+// with no `~/.m2`, so every run paid that fetch inside the test task, and when it was slow or
+// refused every Robolectric class died before a single test ran:
+//
+//   AccountAppearanceRenderTest > classMethod FAILED
+//       java.lang.AssertionError at MavenArtifactFetcher.java:129
+//           Caused by: java.io.IOException at HttpURLConnection.java:2034
+//   > Could not execute test class 'lol.mony.harmony.EmojiImageRenderTest'.
+//
+// The jars are Gradle dependencies now, and the test JVM reads them from a directory Gradle
+// filled, so there is nothing left for the tests to fetch. These assertions are what keep it
+// that way: a build that went back to letting Robolectric fetch would pass on a machine whose
+// `~/.m2` was already warm and fail on a runner, which is the failure this is about.
+test('the tests run offline, against SDK jars Gradle resolved', () => {
+  const gradle = read('app/build.gradle.kts');
+  assert.match(gradle, /systemProperty\("robolectric\.offline", "true"\)/,
+    'Robolectric must not fetch an SDK while the tests run');
+  assert.match(gradle, /systemProperty\("robolectric\.dependency\.dir"/,
+    'and it must be told where the jars Gradle resolved are');
+  assert.match(gradle, /dependsOn\(unpackRobolectricSdks\)/,
+    'the directory is filled before the test JVM reads it');
+  assert.match(gradle, /org\.robolectric:android-all-instrumented:/,
+    'the jars come from Gradle');
+  // One configuration per level: the four jars share a coordinate, so one configuration would
+  // let Gradle keep the newest and drop the rest, and three levels would fail at test time.
+  assert.match(gradle, /val robolectricSdks: List<Configuration>/,
+    'each SDK level resolves on its own, or conflict resolution keeps only the newest');
+});
+
+// The SDK levels the tests name and the levels Gradle resolves have to be the same set: a
+// `@Config(sdk = [31])` added without a matching row fails at test time with "Unable to locate
+// dependency", which is a worse error than a build that does not compile.
+test('every SDK a test asks for is one Gradle resolves', () => {
+  const gradle = read('app/build.gradle.kts');
+  const resolved = [...gradle.matchAll(/^\s*(\d+) to "/gm)].map((m) => Number(m[1]));
+  assert.ok(resolved.length > 0, 'no SDK levels are resolved at all');
+  const asked = new Set();
+  for (const file of globSync('app/src/test/**/*.kt', { cwd: root })) {
+    for (const m of read(file).matchAll(/@Config\([^)]*sdk\s*=\s*\[([^\]]*)\]/g)) {
+      for (const n of m[1].split(',')) if (n.trim()) asked.add(Number(n.trim()));
+    }
+  }
+  assert.ok(asked.size > 0, 'no test names an SDK');
+  for (const level of [...asked].sort()) {
+    assert.ok(resolved.includes(level),
+      `a test runs at SDK ${level}, which robolectricSdkLevels does not resolve`);
+  }
+});
+
+// The jars are 100-130 MB each and do not change between runs, so the cache is what makes the
+// resolution cheap rather than a slower version of the fetch it replaced.
+test('the build job caches the Gradle directories the SDK jars land in', () => {
+  const build = parse(ANDROID).jobs.build;
+  const caches = build.steps.filter((s) => /^actions\/cache@/.test(s.uses || ''));
+  assert.equal(caches.length, 1, 'the build job caches once, or not at all');
+  const paths = caches[0].with.path;
+  assert.match(paths, /~\/\.gradle\/caches/, 'the dependency cache is what holds the jars');
+  assert.match(paths, /~\/\.gradle\/wrapper/, 'and the wrapper is what runs Gradle at all');
+  // Without a restore key a change to any Gradle file throws the whole cache away, which is
+  // most of the jars most of the time.
+  assert.ok(caches[0].with['restore-keys'], 'a prefix restore keeps the jars a version bump did not change');
+});

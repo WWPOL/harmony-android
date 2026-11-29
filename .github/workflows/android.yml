@@ -114,6 +114,23 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      # Gradle's dependency cache and its wrapper. The test task resolves Robolectric's Android
+      # SDK jars (`android-all-instrumented`, 100-130 MB each, one per SDK level the tests name)
+      # as ordinary dependencies -- see `robolectricSdkLevels` in app/build.gradle.kts for why
+      # they are not left to Robolectric's own test-time fetcher -- so they land here rather than
+      # in `~/.m2`, and a run without this cache pays for all four of them again.
+      #
+      # `restore-keys` matters as much as the key: the key names the Gradle files, so a commit
+      # that changes a version would otherwise start from nothing. A prefix match keeps the
+      # jars that did not change.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts', 'gradle/wrapper/gradle-wrapper.properties', 'gradle/libs.versions.toml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
       # Name the packages instead of taking the action's default, which is
       # `tools platform-tools`. cmdline-tools 16.0 does not carry `tools`, so the action
       # would fail inside itself before any step of this job runs.
